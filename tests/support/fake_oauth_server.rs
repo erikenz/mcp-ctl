@@ -24,6 +24,7 @@
 //! --static-token <s>     also accept `Authorization: Bearer <s>`, for a profile that
 //!                        carries its own credential
 //! --redirect             answer POST /mcp with a 307 instead of serving it
+//! --instructions <text>  include InitializeResult.instructions
 //! ```
 
 use serde_json::{Value, json};
@@ -43,6 +44,7 @@ fn main() {
             "--short-expiry" => options.short_expiry = true,
             "--static-token" => options.static_token = args.next(),
             "--redirect" => options.redirect = true,
+            "--instructions" => options.instructions = args.next(),
             other => {
                 eprintln!("fake-oauth-server: unknown flag {other}");
                 std::process::exit(2);
@@ -84,6 +86,7 @@ struct Options {
     reject_first_token: bool,
     short_expiry: bool,
     static_token: Option<String>,
+    instructions: Option<String>,
 }
 
 struct PendingCode {
@@ -557,11 +560,17 @@ fn mcp_server(
                 return respond(stream, 202, "Accepted", &[], "");
             }
             let result = match method.as_str() {
-                "initialize" => json!({
-                    "protocolVersion": "2025-06-18",
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "fake-remote", "version": "1.0.0" }
-                }),
+                "initialize" => {
+                    let mut result = json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "fake-remote", "version": "1.0.0" }
+                    });
+                    if let Some(instructions) = &state.lock().unwrap().options.instructions {
+                        result["instructions"] = json!(instructions);
+                    }
+                    result
+                }
                 "tools/list" => json!({
                     "tools": [{
                         "name": "ping",

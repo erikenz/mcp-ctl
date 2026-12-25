@@ -856,6 +856,7 @@ fn status_reports_stopped_and_idle_servers() {
         fake_server_entry("alpha", &[]),
         staged_server_entry("beta", "beta_echo"),
         staged_server_entry("gamma", "gamma_echo"),
+        r#""disabled-idle": { "command": "true", "enabled": false }"#.to_string(),
     ]));
     let daemon = Daemon::start_with(
         sandbox,
@@ -883,9 +884,10 @@ fn status_reports_stopped_and_idle_servers() {
     // Stopped on purpose, which must not read like a crash.
     assert!(text.contains("beta (stopped)"), "{text}");
     assert!(!text.contains("(exited)"), "{text}");
-    // Configured but never served by this daemon.
+    // Configured, enabled, and never served by this daemon.
     assert!(text.contains("Idle:"), "{text}");
     assert!(text.contains("gamma"), "{text}");
+    assert!(!text.contains("disabled-idle"), "{text}");
 }
 
 #[test]
@@ -928,4 +930,851 @@ fn a_crashing_server_without_the_policy_stays_down() {
     let tools = tools_at(daemon.hub_port);
     assert!(!tools.contains(&"flappy_echo".to_string()), "{tools:?}");
     assert!(tools.contains(&"echo".to_string()), "{tools:?}");
+}
+
+/// A `mcpServers` entry value that runs the fake MCP server, ready to be customized.
+fn fake_server_value(name: &str, extra_args: &[&str]) -> Value {
+    let mut args = vec![json!("--name"), json!(name)];
+    for argument in extra_args {
+        args.push(json!(argument));
+    }
+    json!({
+        "command": env!("CARGO_BIN_EXE_mcp-fake-server"),
+        "args": args,
+        "serve": true
+    })
+}
+
+/// A complete profile fragment with the given server entries.
+fn mcp_json_entries(entries: &[(&str, Value)]) -> String {
+    let servers: serde_json::Map<String, Value> = entries
+        .iter()
+        .map(|(name, value)| ((*name).to_string(), value.clone()))
+        .collect();
+    json!({ "mcpServers": servers }).to_string()
+}
+
+fn catalog_call(daemon: &Daemon, arguments: Value) -> Value {
+    daemon
+        .post(json!({
+            "jsonrpc": "2.0",
+            "id": 40,
+            "method": "tools/call",
+            "params": { "name": "mcp_ctl_servers", "arguments": arguments }
+        }))
+        .json()
+}
+
+#[test]
+fn tool_descriptions_and_hub_instructions_advertise_each_server() {
+    let sandbox = Sandbox::new("hub-advertise");
+    let mut described = fake_server_value(
+        "described",
+        &[
+            "--instructions",
+            "# Heading\nDo things with stuff\nmore detail",
+            "--title",
+            "Described Backend",
+        ],
+    );
+    described["description"] = json!("Short configured summary");
+    described["prefix"] = json!("dsc");
+    let baseline = fake_server_value("baseline", &["--instructions", "# Only Title"]);
+    let titled = fake_server_value("titled", &["--title", "Nice Title"]);
+    let multiline = fake_server_value(
+        "multiline",
+        &[
+            "--instructions",
+            "First line summary\nSecond line instructions",
+        ],
+    );
+    let bare = fake_server_value("bare", &["--bare-tool", "bare_tool"]);
+    sandbox.mcp_json(&mcp_json_entries(&[
+        ("described", described),
+        ("baseline", baseline),
+        ("titled", titled),
+        ("multiline", multiline),
+        ("bare", bare),
+    ]));
+    let daemon = Daemon::start(sandbox);
+
+    let initialize = daemon
+        .post(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18" }
+        }))
+        .json();
+    let instructions = initialize["result"]["instructions"]
+        .as_str()
+        .expect("hub instructions are present")
+        .to_string();
+    assert!(
+        instructions.starts_with(
+            "MCP hub serving 5 server(s): bare (4 tool(s)), baseline (3 tool(s)), described (3 tool(s), prefix: dsc_), multiline (3 tool(s)), titled (3 tool(s)). Tool descriptions start with [server]; call mcp_ctl_servers for server details and usage instructions."
+        ),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains(
+            "- described (running, 3 tool(s), prefix: dsc_): Short configured summary (full instructions via mcp_ctl_servers)"
+        ),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains(
+            "- multiline (running, 3 tool(s)): First line summary (full instructions via mcp_ctl_servers)"
+        ),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains("- titled (running, 3 tool(s)): Nice Title"),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains("- baseline (running, 3 tool(s)): Only Title"),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains("- bare (running, 4 tool(s)): Tools: bare_tool, echo, fail, slow"),
+        "{instructions}"
+    );
+
+    let discover = daemon
+        .post(json!({ "jsonrpc": "2.0", "id": 2, "method": "server/discover" }))
+        .json();
+    assert_eq!(discover["result"]["instructions"], json!(instructions));
+
+    let listing = daemon
+        .post(json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }))
+        .json();
+    let definitions = listing["result"]["tools"].as_array().unwrap();
+    let description = |name: &str| {
+        definitions
+            .iter()
+            .find(|tool| tool["name"] == json!(name))
+            .and_then(|tool| tool["description"].as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| panic!("missing tool {name}"))
+    };
+    assert_eq!(description("dsc_echo"), "[described] echoes its arguments");
+    assert_eq!(description("bare_tool"), "[bare]");
+
+    let roster = catalog_call(&daemon, json!({}));
+    let servers = roster["result"]["structuredContent"]["servers"]
+        .as_array()
+        .unwrap();
+    let entry = |name: &str| {
+        servers
+            .iter()
+            .find(|server| server["name"] == json!(name))
+            .unwrap_or_else(|| panic!("missing roster entry {name}"))
+    };
+    assert_eq!(
+        entry("described")["summary"],
+        json!("Short configured summary")
+    );
+    assert_eq!(entry("described")["has_instructions"], json!(true));
+    assert_eq!(entry("baseline")["summary"], json!("Only Title"));
+    assert_eq!(entry("titled")["summary"], json!("Nice Title"));
+    assert_eq!(entry("multiline")["summary"], json!("First line summary"));
+    assert_eq!(
+        entry("bare")["summary"],
+        json!("Tools: bare_tool, echo, fail, slow")
+    );
+    assert!(
+        roster["result"]["structuredContent"]
+            .get("start_hint")
+            .is_none()
+    );
+    let roster_text = roster["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        roster_text.contains("(full instructions: pass server=\"described\")"),
+        "{roster_text}"
+    );
+    assert!(
+        roster_text.contains("(full instructions: pass server=\"multiline\")"),
+        "{roster_text}"
+    );
+    assert!(
+        !roster_text.contains("pass server=\"bare\""),
+        "{roster_text}"
+    );
+
+    let detail = catalog_call(&daemon, json!({ "server": "described" }));
+    let structured = &detail["result"]["structuredContent"];
+    assert_eq!(
+        structured["instructions"],
+        json!("# Heading\nDo things with stuff\nmore detail")
+    );
+    assert_eq!(structured["description"], json!("Short configured summary"));
+    assert_eq!(
+        structured["serverInfo"]["title"],
+        json!("Described Backend")
+    );
+    assert_eq!(
+        structured["tools"],
+        json!(["dsc_echo", "dsc_fail", "dsc_slow"])
+    );
+    assert!(structured.get("start_command").is_none());
+    let text = detail["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(text.contains("# Heading"), "{text}");
+    assert!(text.contains("more detail"), "{text}");
+
+    let multiline_detail = catalog_call(&daemon, json!({ "server": "multiline" }));
+    assert_eq!(
+        multiline_detail["result"]["structuredContent"]["instructions"],
+        json!("First line summary\nSecond line instructions")
+    );
+    let text = multiline_detail["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(text.contains("Second line instructions"), "{text}");
+}
+
+#[test]
+fn single_line_long_instructions_are_capped_and_trigger_the_full_instructions_note() {
+    let sandbox = Sandbox::new("hub-long-instructions");
+    let long = "x".repeat(200);
+    let verbose = fake_server_value("verbose", &["--instructions", &long]);
+    sandbox.mcp_json(&mcp_json_entries(&[("verbose", verbose)]));
+    let daemon = Daemon::start(sandbox);
+
+    let initialize = daemon
+        .post(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        }))
+        .json();
+    let instructions = initialize["result"]["instructions"]
+        .as_str()
+        .expect("hub instructions are present");
+    let bullet = instructions
+        .lines()
+        .find(|line| line.starts_with("- verbose"))
+        .unwrap_or_else(|| panic!("missing verbose bullet: {instructions}"));
+    let detail = bullet
+        .strip_prefix("- verbose (running, 3 tool(s)): ")
+        .unwrap_or_else(|| panic!("unexpected verbose bullet: {bullet}"));
+    let (summary, note) = detail
+        .split_once(" (full instructions via mcp_ctl_servers)")
+        .unwrap_or_else(|| panic!("missing full instructions note: {bullet}"));
+    assert_eq!(summary.chars().count(), 160);
+    assert_eq!(summary, format!("{}...", "x".repeat(157)));
+    assert!(note.is_empty(), "{bullet}");
+
+    let roster = catalog_call(&daemon, json!({}));
+    let roster_text = roster["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        roster_text.contains("(full instructions: pass server=\"verbose\")"),
+        "{roster_text}"
+    );
+}
+
+#[test]
+fn editing_prefix_while_running_keeps_the_catalog_in_step_until_restart() {
+    let sandbox = Sandbox::new("hub-prefix-live");
+    let mut alpha = fake_server_value("alpha", &["--tool", "alpha_echo"]);
+    sandbox.mcp_json(&mcp_json_entries(&[("alpha", alpha.clone())]));
+    let daemon = Daemon::start(sandbox);
+
+    let tools = tools_at(daemon.hub_port);
+    assert!(tools.contains(&"alpha_echo".to_string()), "{tools:?}");
+    alpha["prefix"] = json!("px");
+    daemon
+        .sandbox
+        .mcp_json(&mcp_json_entries(&[("alpha", alpha.clone())]));
+    // Any lifecycle command reloads the profile catalogue before acting; alpha is
+    // already running, so the start refusal still exercises that reload.
+    let reload = daemon.sandbox.run(&["server", "start", "alpha"]);
+    assert!(!reload.status.success());
+    let stderr = String::from_utf8_lossy(&reload.stderr);
+    assert!(stderr.contains("already running"), "{stderr}");
+
+    let tools = tools_at(daemon.hub_port);
+    assert!(tools.contains(&"alpha_echo".to_string()), "{tools:?}");
+    assert!(!tools.contains(&"px_alpha_echo".to_string()), "{tools:?}");
+    let initialize = daemon
+        .post(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        }))
+        .json();
+    let instructions = initialize["result"]["instructions"]
+        .as_str()
+        .expect("hub instructions are present");
+    assert!(
+        instructions.contains("- alpha (running, 3 tool(s)): "),
+        "{instructions}"
+    );
+    assert!(!instructions.contains("px_"), "{instructions}");
+    let roster = catalog_call(&daemon, json!({}));
+    let alpha_entry = roster["result"]["structuredContent"]["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|server| server["name"] == json!("alpha"))
+        .unwrap();
+    assert_eq!(alpha_entry["prefix"], Value::Null);
+    let roster_text = roster["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!roster_text.contains("px_"), "{roster_text}");
+
+    let restart = daemon.sandbox.run(&["server", "restart", "alpha"]);
+    assert!(
+        restart.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restart.stderr)
+    );
+    let tools = tools_at(daemon.hub_port);
+    assert!(tools.contains(&"px_alpha_echo".to_string()), "{tools:?}");
+    assert!(!tools.contains(&"alpha_echo".to_string()), "{tools:?}");
+    let initialize = daemon
+        .post(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {}
+        }))
+        .json();
+    let instructions = initialize["result"]["instructions"]
+        .as_str()
+        .expect("hub instructions are present");
+    assert!(
+        instructions.contains("- alpha (running, 3 tool(s), prefix: px_): "),
+        "{instructions}"
+    );
+    let roster = catalog_call(&daemon, json!({}));
+    let alpha_entry = roster["result"]["structuredContent"]["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|server| server["name"] == json!("alpha"))
+        .unwrap();
+    assert_eq!(alpha_entry["prefix"], json!("px"));
+    let roster_text = roster["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(roster_text.contains("prefix: px_"), "{roster_text}");
+}
+
+#[test]
+fn stopped_removed_and_disabled_servers_disappear_after_a_lifecycle_reload() {
+    let sandbox = Sandbox::new("hub-catalog-removal");
+    let alpha = fake_server_value("alpha", &["--tool", "alpha_echo"]);
+    let mut beta = fake_server_value("beta", &["--tool", "beta_echo"]);
+    beta["serve"] = json!(false);
+    let mut gamma = fake_server_value("gamma", &["--tool", "gamma_echo"]);
+    gamma["serve"] = json!(false);
+    sandbox.mcp_json(&mcp_json_entries(&[
+        ("alpha", alpha.clone()),
+        ("beta", beta.clone()),
+        ("gamma", gamma.clone()),
+    ]));
+    let daemon = Daemon::start(sandbox);
+
+    for name in ["beta", "gamma"] {
+        let start = daemon.sandbox.run(&["server", "start", name]);
+        assert!(
+            start.status.success(),
+            "{}",
+            String::from_utf8_lossy(&start.stderr)
+        );
+    }
+    let initialize = daemon
+        .post(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        }))
+        .json();
+    let instructions = initialize["result"]["instructions"]
+        .as_str()
+        .expect("hub instructions are present");
+    assert!(instructions.contains("beta"), "{instructions}");
+    assert!(instructions.contains("gamma"), "{instructions}");
+
+    // Remove beta from the profile entirely and disable gamma.
+    gamma["enabled"] = json!(false);
+    daemon.sandbox.mcp_json(&mcp_json_entries(&[
+        ("alpha", alpha.clone()),
+        ("gamma", gamma.clone()),
+    ]));
+    for name in ["beta", "gamma"] {
+        let stop = daemon.sandbox.run(&["server", "stop", name]);
+        assert!(
+            stop.status.success(),
+            "{}",
+            String::from_utf8_lossy(&stop.stderr)
+        );
+    }
+
+    let initialize = daemon
+        .post(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {}
+        }))
+        .json();
+    let instructions = initialize["result"]["instructions"]
+        .as_str()
+        .expect("hub instructions are present");
+    assert!(
+        instructions.starts_with("MCP hub serving 1 server(s): alpha (3 tool(s))."),
+        "{instructions}"
+    );
+    assert!(!instructions.contains("beta"), "{instructions}");
+    assert!(!instructions.contains("gamma"), "{instructions}");
+
+    let roster = catalog_call(&daemon, json!({}));
+    let servers = roster["result"]["structuredContent"]["servers"]
+        .as_array()
+        .unwrap();
+    assert_eq!(servers.len(), 1, "{servers:?}");
+    assert_eq!(servers[0]["name"], json!("alpha"));
+    let roster_text = roster["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!roster_text.contains("beta"), "{roster_text}");
+    assert!(!roster_text.contains("gamma"), "{roster_text}");
+    for hidden in ["beta", "gamma"] {
+        let detail = catalog_call(&daemon, json!({ "server": hidden }));
+        assert_eq!(detail["result"]["isError"], json!(true), "{detail}");
+        let text = detail["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains(&format!("Unknown server '{hidden}'")),
+            "{text}"
+        );
+    }
+
+    let status = daemon.sandbox.run(&["status"]);
+    let status_text = String::from_utf8_lossy(&status.stdout);
+    assert!(status_text.contains("beta (stopped)"), "{status_text}");
+    assert!(status_text.contains("gamma (stopped)"), "{status_text}");
+    assert!(!status_text.contains("Idle:"), "{status_text}");
+}
+
+#[test]
+fn catalog_tool_renames_backend_collisions_and_is_excluded_from_tool_counts() {
+    let sandbox = Sandbox::new("hub-catalog-collision");
+    sandbox.mcp_json(&mcp_json_with(&[fake_server_entry(
+        "alpha",
+        &["--tool", "mcp_ctl_servers"],
+    )]));
+    let daemon = Daemon::start(sandbox);
+
+    let listing = daemon
+        .post(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+        .json();
+    let definitions = listing["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = definitions
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(names.contains(&"mcp_ctl_servers"), "{names:?}");
+    assert!(names.contains(&"alpha_mcp_ctl_servers"), "{names:?}");
+    let builtin = definitions
+        .iter()
+        .find(|tool| tool["name"] == json!("mcp_ctl_servers"))
+        .unwrap();
+    assert!(
+        builtin["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("[mcp-ctl]"),
+        "{builtin}"
+    );
+    let renamed = definitions
+        .iter()
+        .find(|tool| tool["name"] == json!("alpha_mcp_ctl_servers"))
+        .unwrap();
+    assert_eq!(
+        renamed["description"],
+        json!("[alpha] echoes its arguments")
+    );
+
+    let roster = catalog_call(&daemon, json!({}));
+    assert_eq!(
+        roster["result"]["structuredContent"]["servers"][0]["tool_count"],
+        json!(3)
+    );
+    let forwarded = daemon.call_tool("alpha_mcp_ctl_servers").json();
+    let text = forwarded["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(text.contains("echo:"), "{text}");
+
+    let status = daemon.sandbox.run(&["status", "--json"]);
+    assert!(status.status.success());
+    let parsed: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(parsed["status"]["total_tools"], json!(3));
+}
+
+#[test]
+fn catalog_tool_can_be_disabled() {
+    let sandbox = Sandbox::new("hub-catalog-disabled");
+    sandbox.mcp_json(&mcp_json_with(&[fake_server_entry(
+        "alpha",
+        &["--tool", "mcp_ctl_servers"],
+    )]));
+    sandbox.config_json(r#"{ "server": { "catalog_tool": false } }"#);
+    let daemon = Daemon::start(sandbox);
+
+    let tools = tools_at(daemon.hub_port);
+    assert!(tools.contains(&"mcp_ctl_servers".to_string()), "{tools:?}");
+    assert_eq!(tools.len(), 3, "{tools:?}");
+
+    let listing = daemon
+        .post(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+        .json();
+    let definitions = listing["result"]["tools"].as_array().unwrap();
+    let definition = definitions
+        .iter()
+        .find(|tool| tool["name"] == json!("mcp_ctl_servers"))
+        .unwrap();
+    assert_eq!(
+        definition["description"],
+        json!("[alpha] echoes its arguments")
+    );
+
+    let call = daemon
+        .post(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "mcp_ctl_servers",
+                "arguments": { "server": "alpha" }
+            }
+        }))
+        .json();
+    assert!(call["result"].get("structuredContent").is_none(), "{call}");
+    let text = call["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("echo:"), "{text}");
+}
+
+#[test]
+fn local_hub_advertises_idle_and_stopped_servers_without_leaking_config() {
+    let sandbox = Sandbox::new("hub-local-privacy");
+    let secret_cwd = sandbox.dir.join("secret-cwd-marker");
+    std::fs::create_dir_all(&secret_cwd).unwrap();
+    let mut alpha = fake_server_value("alpha", &["--tool", "alpha_echo", "secret-arg-marker"]);
+    alpha["cwd"] = json!(secret_cwd.to_string_lossy());
+    alpha["env"] = json!({ "SECRET_ENV_MARKER": "secret-env-value-marker" });
+    alpha["description"] = json!("Alpha service");
+    let mut beta = fake_server_value("beta", &["--tool", "beta_echo"]);
+    beta["serve"] = json!(false);
+    beta["description"] = json!("Beta service");
+    beta["prefix"] = json!("b");
+    let gamma = json!({
+        "url": "http://127.0.0.1:9/secret-url-marker",
+        "serve": false,
+        "description": "Gamma remote"
+    });
+    let disabled = json!({
+        "command": "true",
+        "enabled": false,
+        "description": "Disabled hidden entry"
+    });
+    sandbox.mcp_json(&mcp_json_entries(&[
+        ("alpha", alpha),
+        ("beta", beta),
+        ("gamma", gamma),
+        ("disabled", disabled),
+    ]));
+    let daemon = Daemon::start(sandbox);
+
+    let initialize = daemon
+        .post(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        }))
+        .json();
+    let instructions = initialize["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        instructions.starts_with(
+            "MCP hub serving 1 server(s): alpha (3 tool(s)); idle: beta, gamma. Tool descriptions start with [server]; call mcp_ctl_servers for server details and usage instructions."
+        ),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains(
+            "- beta (idle, prefix: b_): Beta service — start locally with: mcp-ctl server start beta"
+        ),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains(
+            "- gamma (idle): Gamma remote — start locally with: mcp-ctl server start gamma"
+        ),
+        "{instructions}"
+    );
+    assert!(!instructions.contains("disabled"), "{instructions}");
+
+    let roster = catalog_call(&daemon, json!({}));
+    assert_eq!(
+        roster["result"]["structuredContent"]["start_hint"],
+        json!("Start an idle or stopped server locally with: mcp-ctl server start <name>")
+    );
+    let servers = roster["result"]["structuredContent"]["servers"]
+        .as_array()
+        .unwrap();
+    let status = |name: &str| {
+        servers
+            .iter()
+            .find(|server| server["name"] == json!(name))
+            .unwrap()["status"]
+            .clone()
+    };
+    assert_eq!(status("alpha"), json!("running"));
+    assert_eq!(status("beta"), json!("idle"));
+    assert_eq!(status("gamma"), json!("idle"));
+
+    let alpha_detail = catalog_call(&daemon, json!({ "server": "alpha" }));
+    let beta_detail = catalog_call(&daemon, json!({ "server": "beta" }));
+    let gamma_detail = catalog_call(&daemon, json!({ "server": "gamma" }));
+    let visible = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        serde_json::to_string(&initialize).unwrap(),
+        serde_json::to_string(&roster).unwrap(),
+        serde_json::to_string(&alpha_detail).unwrap(),
+        serde_json::to_string(&beta_detail).unwrap(),
+        serde_json::to_string(&gamma_detail).unwrap(),
+    );
+    for marker in [
+        "SECRET_ENV_MARKER",
+        "secret-env-value-marker",
+        "secret-arg-marker",
+        "secret-url-marker",
+        "secret-cwd-marker",
+        "\"command\"",
+        "\"args\"",
+        "\"url\"",
+        "\"cwd\"",
+        "\"env\"",
+    ] {
+        assert!(!visible.contains(marker), "leaked {marker}: {visible}");
+    }
+    assert_eq!(
+        gamma_detail["result"]["structuredContent"]["status"],
+        json!("idle")
+    );
+    assert_eq!(
+        gamma_detail["result"]["structuredContent"]["start_command"],
+        json!("mcp-ctl server start gamma")
+    );
+
+    // Starting an idle server updates the live catalogue without restarting the hub.
+    let start = daemon.sandbox.run(&["server", "start", "beta"]);
+    assert!(
+        start.status.success(),
+        "{}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let instructions = daemon
+        .post(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {}
+        }))
+        .json()["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        instructions.starts_with(
+            "MCP hub serving 2 server(s): alpha (3 tool(s)), beta (3 tool(s), prefix: b_); idle: gamma."
+        ),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains("- beta (running, 3 tool(s), prefix: b_): Beta service"),
+        "{instructions}"
+    );
+    let roster = catalog_call(&daemon, json!({}));
+    let servers = roster["result"]["structuredContent"]["servers"]
+        .as_array()
+        .unwrap();
+    let beta = servers
+        .iter()
+        .find(|server| server["name"] == json!("beta"))
+        .unwrap();
+    assert_eq!(beta["status"], json!("running"));
+    assert_eq!(beta["tool_count"], json!(3));
+
+    // Stopping it moves it to "stopped" with a local start hint.
+    let stop = daemon.sandbox.run(&["server", "stop", "beta"]);
+    assert!(
+        stop.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    let instructions = daemon
+        .post(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "initialize",
+            "params": {}
+        }))
+        .json()["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        instructions.starts_with(
+            "MCP hub serving 1 server(s): alpha (3 tool(s)); idle: gamma; stopped: beta."
+        ),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains(
+            "- beta (stopped, prefix: b_): Beta service — start locally with: mcp-ctl server start beta"
+        ),
+        "{instructions}"
+    );
+    let roster = catalog_call(&daemon, json!({}));
+    let servers = roster["result"]["structuredContent"]["servers"]
+        .as_array()
+        .unwrap();
+    let beta = servers
+        .iter()
+        .find(|server| server["name"] == json!("beta"))
+        .unwrap();
+    assert_eq!(beta["status"], json!("stopped"));
+    assert_eq!(beta["tool_count"], json!(0));
+    let detail = catalog_call(&daemon, json!({ "server": "beta" }));
+    assert_eq!(
+        detail["result"]["structuredContent"]["start_command"],
+        json!("mcp-ctl server start beta")
+    );
+}
+
+#[test]
+fn authenticated_hub_hides_idle_and_stopped_servers_from_clients() {
+    let sandbox = Sandbox::new("hub-exposed-privacy");
+    let mut alpha = fake_server_value("alpha", &["--tool", "alpha_echo"]);
+    alpha["description"] = json!("Alpha service");
+    let mut beta = fake_server_value("beta", &["--tool", "beta_echo"]);
+    beta["serve"] = json!(false);
+    beta["description"] = json!("Beta service");
+    let mut gamma = fake_server_value("gamma", &["--tool", "gamma_echo"]);
+    gamma["description"] = json!("Gamma service");
+    sandbox.mcp_json(&mcp_json_entries(&[
+        ("alpha", alpha),
+        ("beta", beta),
+        ("gamma", gamma),
+    ]));
+    sandbox.config_json(
+        r#"{ "auth": { "bearer_token": { "source": "env", "name": "MCP_CTL_TEST_TOKEN" } } }"#,
+    );
+    sandbox.env_file("MCP_CTL_TEST_TOKEN=0123456789abcdef\n");
+    let daemon = Daemon::start_with(sandbox, &["up", "-d", "--no-tunnel", "--port=0"]);
+    let token = "Bearer 0123456789abcdef";
+
+    let stop = daemon.sandbox.run(&["server", "stop", "gamma"]);
+    assert!(
+        stop.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+
+    let request = |body: Value| {
+        daemon.request(
+            "POST",
+            "/mcp",
+            Some(body.to_string()),
+            &[("Authorization", token)],
+        )
+    };
+
+    let initialize = request(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {}
+    }))
+    .json();
+    let instructions = initialize["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        instructions.starts_with(
+            "MCP hub serving 1 server(s): alpha (3 tool(s)). Tool descriptions start with [server]; call mcp_ctl_servers for server details and usage instructions."
+        ),
+        "{instructions}"
+    );
+    assert!(instructions.contains("- alpha (running, 3 tool(s)): Alpha service"));
+    for hidden in ["beta", "gamma", "idle", "stopped", "mcp-ctl server start"] {
+        assert!(!instructions.contains(hidden), "{instructions}");
+    }
+
+    let roster = request(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": { "name": "mcp_ctl_servers", "arguments": {} }
+    }))
+    .json();
+    let servers = roster["result"]["structuredContent"]["servers"]
+        .as_array()
+        .unwrap();
+    assert_eq!(servers.len(), 1, "{servers:?}");
+    assert_eq!(servers[0]["name"], json!("alpha"));
+    assert_eq!(servers[0]["status"], json!("running"));
+    assert!(
+        roster["result"]["structuredContent"]
+            .get("start_hint")
+            .is_none()
+    );
+    let roster_text = roster["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !roster_text.contains("mcp-ctl server start"),
+        "{roster_text}"
+    );
+    assert!(!roster_text.contains("beta"), "{roster_text}");
+    assert!(!roster_text.contains("gamma"), "{roster_text}");
+
+    for hidden in ["beta", "gamma"] {
+        let detail = request(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "mcp_ctl_servers", "arguments": { "server": hidden } }
+        }))
+        .json();
+        assert_eq!(detail["result"]["isError"], json!(true), "{detail}");
+        let text = detail["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains(&format!("Unknown server '{hidden}'")),
+            "{text}"
+        );
+        assert!(text.contains("Available servers: alpha"), "{text}");
+    }
+
+    let alpha_detail = request(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": { "name": "mcp_ctl_servers", "arguments": { "server": "alpha" } }
+    }))
+    .json();
+    assert!(
+        alpha_detail["result"]["structuredContent"]
+            .get("start_command")
+            .is_none()
+    );
 }

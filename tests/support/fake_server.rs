@@ -19,6 +19,9 @@
 //! --hang-initialize      never answer initialize
 //! --notifications <n>    emit n unsolicited notifications after initialize
 //! --garbage              write one non-UTF-8 line to stdout before answering anything
+//! --instructions <text>  include InitializeResult.instructions
+//! --title <text>         include serverInfo.title
+//! --bare-tool <name>     add an extra tool with no description field
 //! ```
 
 use serde_json::{Value, json};
@@ -43,6 +46,9 @@ struct Options {
     hang_initialize: bool,
     notifications: usize,
     garbage: bool,
+    instructions: Option<String>,
+    title: Option<String>,
+    bare_tools: Vec<String>,
 }
 
 impl Options {
@@ -58,6 +64,9 @@ impl Options {
             hang_initialize: false,
             notifications: 0,
             garbage: false,
+            instructions: None,
+            title: None,
+            bare_tools: Vec::new(),
         };
 
         let mut index = 0;
@@ -99,6 +108,20 @@ impl Options {
                 }
                 "--exit-after-ms" => {
                     options.exit_after_ms = value.and_then(|value| value.parse().ok());
+                    index += 2;
+                }
+                "--instructions" => {
+                    options.instructions = value;
+                    index += 2;
+                }
+                "--title" => {
+                    options.title = value;
+                    index += 2;
+                }
+                "--bare-tool" => {
+                    if let Some(name) = value {
+                        options.bare_tools.push(name);
+                    }
                     index += 2;
                 }
                 "--hang-initialize" => {
@@ -195,25 +218,31 @@ fn run(options: &Options) -> Result<(), String> {
                     .and_then(Value::as_str)
                     .unwrap_or("2024-11-05")
                     .to_string();
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "protocolVersion": version,
-                        "capabilities": { "tools": {} },
-                        "serverInfo": { "name": options.name, "version": "fake" }
-                    }
-                })
+                let mut server_info = json!({ "name": options.name, "version": "fake" });
+                if let Some(title) = &options.title {
+                    server_info["title"] = json!(title);
+                }
+                let mut result = json!({
+                    "protocolVersion": version,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": server_info
+                });
+                if let Some(instructions) = &options.instructions {
+                    result["instructions"] = json!(instructions);
+                }
+                json!({ "jsonrpc": "2.0", "id": id, "result": result })
             }
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "tools": [
-                    { "name": options.tool, "description": "echoes its arguments", "inputSchema": { "type": "object" } },
-                    { "name": "slow", "description": "sleeps before answering", "inputSchema": { "type": "object" } },
-                    { "name": "fail", "description": "always fails", "inputSchema": { "type": "object" } }
-                ]}
-            }),
+            "tools/list" => {
+                let mut tools = vec![
+                    json!({ "name": options.tool, "description": "echoes its arguments", "inputSchema": { "type": "object" } }),
+                    json!({ "name": "slow", "description": "sleeps before answering", "inputSchema": { "type": "object" } }),
+                    json!({ "name": "fail", "description": "always fails", "inputSchema": { "type": "object" } }),
+                ];
+                for bare in &options.bare_tools {
+                    tools.push(json!({ "name": bare, "inputSchema": { "type": "object" } }));
+                }
+                json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tools } })
+            }
             "tools/call" => {
                 let tool = params
                     .get("name")

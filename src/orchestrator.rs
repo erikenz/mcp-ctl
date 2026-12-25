@@ -18,7 +18,7 @@ use crate::config::{
 use crate::control::{self, ControlInfo, ControlServer, StateFile};
 use crate::exposure;
 use crate::http::{HttpOptions, HttpServer};
-use crate::hub::{BackendSpec, BackendTimeouts, Hub, RemoteSpec};
+use crate::hub::{BackendSpec, BackendTimeouts, Hub, HubOptions, RemoteSpec};
 use crate::servers::{self, McpServer, RestartPolicy};
 use crate::tray::{self, TrayAction, TrayInfo};
 use crate::{daemon, platform, secret};
@@ -150,6 +150,7 @@ pub fn start_backend(
             headers,
             oauth,
             prefix: server.prefix.as_deref(),
+            description: server.description.as_deref(),
             filter: server.tools.as_ref(),
             timeouts,
         });
@@ -168,6 +169,7 @@ pub fn start_backend(
         env: &env,
         env_clear: server.env_clear,
         prefix: server.prefix.as_deref(),
+        description: server.description.as_deref(),
         filter: server.tools.as_ref(),
         timeouts,
     })
@@ -271,7 +273,13 @@ pub fn up(paths: &Paths, tool_config: &ToolConfig, options: UpOptions) -> Result
         Vec::new()
     };
 
-    let hub = Arc::new(Hub::new());
+    let local_only =
+        bind.is_loopback() && !use_proxy && !use_bearer && !use_tunnel && external_url.is_none();
+    let hub = Arc::new(Hub::with_options(HubOptions {
+        catalog_tool: server_config.catalog_tool,
+        local_only,
+    }));
+    hub.sync_catalog(&tool_config.mcp_servers);
     let (stop_tx, stop_rx) = channel::<()>();
     // Flipped once the backends are connected, so `up -d` reports success only when
     // the service really serves.
@@ -712,6 +720,7 @@ impl Supervisor {
                 return;
             }
         };
+        self.hub.sync_catalog(&config.mcp_servers);
         let Some(server) = config.mcp_servers.get(name) else {
             return;
         };
@@ -764,6 +773,7 @@ impl Supervisor {
                 return;
             }
         };
+        self.hub.sync_catalog(&config.mcp_servers);
         let server_config = config.server();
 
         for name in due {

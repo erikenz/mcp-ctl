@@ -72,6 +72,9 @@ pub struct McpServer {
     /// Optional tool prefix, so `create_issue` becomes `github_create_issue`.
     #[serde(default)]
     pub prefix: Option<String>,
+    /// Optional human/agent-readable summary of what this server provides.
+    #[serde(default)]
+    pub description: Option<String>,
     /// Per-server override of `server.tool_timeout_secs`; 0 disables the timeout.
     #[serde(default)]
     pub timeout_secs: Option<u64>,

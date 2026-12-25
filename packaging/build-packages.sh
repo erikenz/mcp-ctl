@@ -40,8 +40,8 @@ EOF
 dpkg-deb --root-owner-group --build "$root" "$out/mcp-ctl_${version}_${deb_arch}.deb" > /dev/null
 
 # --- .rpm -------------------------------------------------------------------
-mkdir -p "$work/rpm/BUILD" "$work/rpm/SPECS"
-install -m 755 "$binary" "$work/rpm/BUILD/mcp-ctl"
+mkdir -p "$work/rpm/SOURCES" "$work/rpm/SPECS"
+install -m 755 "$binary" "$work/rpm/SOURCES/mcp-ctl"
 cat > "$work/rpm/SPECS/mcp-ctl.spec" <<EOF
 Name: mcp-ctl
 Version: $version
@@ -49,17 +49,19 @@ Release: 1
 Summary: $summary
 License: MIT
 URL: $homepage
+Source0: mcp-ctl
 BuildArch: $rpm_arch
 %description
 Secrets from a password manager, stdio for local editors, and one
 authenticated HTTP endpoint for remote agents.
 %install
-install -D -m 755 %{_builddir}/mcp-ctl %{buildroot}/usr/bin/mcp-ctl
+install -D -m 755 %{SOURCE0} %{buildroot}/usr/bin/mcp-ctl
 %files
 /usr/bin/mcp-ctl
 EOF
 rpmbuild -bb --quiet \
   --define "_topdir $work/rpm" \
+  --define "_sourcedir $work/rpm/SOURCES" \
   --define "_rpmdir $work/rpm/RPMS" \
   "$work/rpm/SPECS/mcp-ctl.spec" > /dev/null
 find "$work/rpm/RPMS" -name '*.rpm' -exec mv {} "$out/mcp-ctl-${version}-1.${rpm_arch}.rpm" \;

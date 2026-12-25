@@ -433,6 +433,19 @@ fn configured_names(paths: &Paths) -> Option<Vec<String>> {
     Some(tool_config.mcp_servers.keys().cloned().collect())
 }
 
+/// The enabled server names in the profile file, the ones `server start` can start.
+fn enabled_names(paths: &Paths) -> Option<Vec<String>> {
+    let tool_config = ToolConfig::load_from(&paths.config_file).ok()?;
+    Some(
+        tool_config
+            .mcp_servers
+            .iter()
+            .filter(|(_, server)| server.enabled)
+            .map(|(name, _)| name.clone())
+            .collect(),
+    )
+}
+
 /// Report what the daemon is doing, or that nothing is running.
 pub fn status(paths: &Paths, as_json: bool) -> Result<()> {
     let state = running_state(paths)?;
@@ -552,7 +565,7 @@ fn print_status(paths: &Paths, report: &StatusReport) {
     }
     // Configured, but not running: a `serve: false` entry waiting to be started, or one
     // stopped on purpose. This is the on-demand workflow's list.
-    if let Some(configured) = configured_names(paths) {
+    if let Some(configured) = enabled_names(paths) {
         let known: std::collections::BTreeSet<&str> = report
             .servers
             .iter()

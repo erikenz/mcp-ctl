@@ -64,6 +64,11 @@
             "type": "string"
           },
           "description": "Extra browser origins allowed to call the hub, for example https://inspector.example:6274."
+        },
+        "catalog_tool": {
+          "type": "boolean",
+          "default": true,
+          "description": "Publish the built-in read-only `mcp_ctl_servers` catalog tool so agents can list servers, statuses, tool counts, and full instructions."
         }
       }
     },
@@ -329,6 +334,10 @@
         "prefix": {
           "type": "string",
           "description": "Prefix for this server's tool names, e.g. github_create_issue."
+        },
+        "description": {
+          "type": "string",
+          "description": "Short human/agent-readable summary of what this server provides. Overrides the backend summary in hub `instructions` and `mcp_ctl_servers`."
         },
         "timeout_secs": {
           "type": "integer",

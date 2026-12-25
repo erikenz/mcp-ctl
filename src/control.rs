@@ -211,6 +211,7 @@ fn lifecycle_reply(hub: &Hub, context: &BackendContext, command: &str, names: &[
             return Reply::failed(format!("cannot read the profile: {error:#}"));
         }
     };
+    hub.sync_catalog(&config.mcp_servers);
 
     let mut lines = Vec::new();
     let mut failures = 0;

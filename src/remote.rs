@@ -49,6 +49,8 @@ pub struct RemoteServer {
     session_id: Option<String>,
     protocol_version: Option<String>,
     tools: Vec<Value>,
+    instructions: Option<String>,
+    server_info: Option<Value>,
     timeout: Option<Duration>,
     next_id: u64,
 }
@@ -81,6 +83,8 @@ impl RemoteServer {
             session_id: None,
             protocol_version: None,
             tools: Vec::new(),
+            instructions: None,
+            server_info: None,
             timeout: timeouts.tool,
             next_id: 1,
         };
@@ -90,6 +94,14 @@ impl RemoteServer {
 
     pub fn tools(&self) -> &[Value] {
         &self.tools
+    }
+
+    pub fn instructions(&self) -> Option<&str> {
+        self.instructions.as_deref()
+    }
+
+    pub fn server_info(&self) -> Option<&Value> {
+        self.server_info.as_ref()
     }
 
     /// Send a JSON-RPC notification; only the transport status matters.
@@ -156,6 +168,10 @@ impl RemoteServer {
                 Some(timeout),
             )
             .with_context(|| format!("server '{}' did not complete its handshake", self.name))?;
+
+        let (instructions, server_info) = crate::hub::handshake_metadata(&result);
+        self.instructions = instructions;
+        self.server_info = server_info;
 
         let version = result
             .get("protocolVersion")

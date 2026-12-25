@@ -167,6 +167,9 @@ pub struct ServerConfig {
     /// (loopback, `bind`, `external_url`) is allowed without being listed; anything else is not.
     #[serde(default)]
     pub allowed_origins: Vec<String>,
+    /// Publish the built-in read-only `mcp_ctl_servers` catalog tool.
+    #[serde(default = "default_true")]
+    pub catalog_tool: bool,
 }
 
 impl Default for ServerConfig {
@@ -180,6 +183,7 @@ impl Default for ServerConfig {
             tool_timeout_secs: default_tool_timeout_secs(),
             secret_timeout_secs: default_secret_timeout_secs(),
             allowed_origins: Vec::new(),
+            catalog_tool: true,
         }
     }
 }

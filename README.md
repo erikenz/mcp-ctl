@@ -107,7 +107,8 @@ mcp-ctl update            # update in place, when the install script owns the bi
 | `url` | — | A remote MCP server over Streamable HTTP. Served like a local one; OAuth is used when the server asks for it. |
 | `headers` | — | Headers for a remote server, keyed by name. Values are secret sources. An `Authorization` header is used as given and turns OAuth off for that server. |
 | `auth` | OAuth | `{"type": "oauth", "scopes": [...], "client_id": ..., "client_secret": ...}` or `{"type": "none"}`. |
-| `serve` | `false` | Whether `mcp-ctl up` starts this server without it being named on the command line. A server that is not started is not reachable at all: nothing is published until `up`, `--all`, `serve: true` or `mcp-ctl server start` brings it in. |
+| `autostart` | `false` | Whether `mcp-ctl up` starts this server without it being named on the command line. A server that is not started is not reachable at all: nothing is published until `up`, `--all`, `autostart: true` or `mcp-ctl server start` brings it in. (`serve` is accepted as a deprecated synonym.) |
+| `description` | — | Short human/agent-readable summary of what this server provides; overrides the backend summary in hub `instructions` and `mcp_ctl_servers`. |
 | `enabled` | `true` | Set to `false` to keep an entry but ignore it everywhere. |
 | `restart` | `never` | `on-failure` restarts this server when it exits on its own, with backoff and a five-attempt cap. |
 | `prefix` | — | Prefix this server's tool names, e.g. `github_create_issue`. |
@@ -202,6 +203,7 @@ Every key is optional. Out of the box mcp-ctl serves `"autostart": true` entries
 | `server.tool_timeout_secs` | `300` | How long one backend tool call may take; `0` waits forever, the maximum is `86400` (24 hours). |
 | `server.secret_timeout_secs` | `30` | How long one external secret lookup may take while starting; a timeout skips that server. `0` waits forever, the maximum is `86400` (24 hours). |
 | `server.allowed_origins` | `[]` | Extra browser origins allowed to call the hub. Origins on a host mcp-ctl is served on are allowed without being listed. |
+| `server.catalog_tool` | `true` | Publish the built-in read-only `mcp_ctl_servers` catalog tool. Set to `false` to hide it; a backend tool with that name then keeps its name instead of being renamed. |
 | `proxy.enabled` | `auto` | Whether `mcp-auth-proxy` is enabled. By default (`auto`), it runs if password or OAuth authentication is configured in `auth`. Set to `false` to disable the auth proxy even if credentials exist, or `true` to require it. |
 | `proxy.port` | `8080` | Port the auth proxy listens on. `0` is not supported: the tunnel target and `status` need the real port. (`server.proxy_port` is accepted as a deprecated synonym.) |
 | `proxy.path` | — | Where `mcp-auth-proxy` lives, if it is not on `PATH` or in `~/.local/bin`. (`server.auth_proxy_path` is accepted as a deprecated synonym.) |
@@ -306,9 +308,18 @@ withdrawn and the rest keep serving. `"restart": "on-failure"` brings it back wi
 help — one second, then doubling, at most five attempts in a row, and the count resets
 once it has stayed up for a minute. Without that key the server stays down until
 `mcp-ctl server start <name>`. `mcp-ctl status` lists a stopped server as `(stopped)`, a
-crashed one as `(exited)`, and one that was never started under `Idle:`.
+crashed one as `(exited)`, and an enabled one that was never started under `Idle:`.
 
 ## Serving over HTTP
+
+### Advertising servers to clients and agents
+
+The hub publishes standard MCP metadata so clients and agents can discover servers without guessing from tool names:
+
+- **`InitializeResult.instructions`** (and `server/discover`) opens with a one-line roster of visible servers, then one bullet per running server. A summary is, in order: the configured `description`; the first meaningful line of the backend's `initialize` instructions (skipping headings and Markdown rules, falling back to the first heading); `serverInfo.title` or `serverInfo.name` when it differs from the profile key; or a sample of published tool names. Summaries are capped at 160 characters. Multi-line or longer instructions, and backends with instructions whose summary is overridden by a configured `description`, are marked `(full instructions via mcp_ctl_servers)` when the catalog tool is enabled.
+- **Tool description prefixes:** every published tool description starts with `[<server>]` using the profile server key, even when `prefix` renames the tool itself (a `prefix: "lounge"` server named `chrome-devtools-lounge` still tags `lounge_click` with `[chrome-devtools-lounge]`). Missing descriptions get just `[<server>]`; leading whitespace and spacing after an existing tag are normalized, and a different tag is not mistaken for this one.
+- **`mcp_ctl_servers`:** a built-in read-only tool (`readOnlyHint: true`) listing each server's name, status, tool count, prefix, summary, and whether instructions exist. Its text roster appends `(full instructions: pass server="<name>")` when instructions are present, for clients that only forward text. Call it with `{"server": "<name>"}` for that server's configured description, `serverInfo`, exact untruncated backend instructions, published tool names, and a local start command when applicable. It is excluded from `mcp-ctl status` tool counts and from the "at least one backend tool" check. When `server.catalog_tool` is enabled, `mcp_ctl_servers` is reserved by the hub, so a colliding unprefixed backend tool named `mcp_ctl_servers` is published as `<server>_mcp_ctl_servers`. Disable it with `"server": { "catalog_tool": false }`.
+- **Local vs. exposed privacy:** an unauthenticated loopback hub with no proxy, bearer token, tunnel, or `external_url` is local-only and also advertises stopped/exited backends and enabled idle profile servers, with `mcp-ctl server start <name>` hints. Once exposed or authenticated, `instructions` and `mcp_ctl_servers` expose only running servers: idle, stopped, and exited servers are hidden and unknown to the catalog tool, and start hints are omitted. A server stopped or crashed after its profile entry was removed or set to `"enabled": false` is no longer advertised in local-only mode either. A running server keeps the prefix it started with in metadata until restarted, matching `tools/list`. Neither `instructions` nor the catalog tool exposes backend `command`, `args`, `url`, `cwd`, or `env` names or values.
 
 ```bash
 mcp-ctl up                         # every server with "autostart": true, in the foreground

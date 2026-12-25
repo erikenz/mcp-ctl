@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use crate::oauth;
 use crate::platform;
 use crate::remote::RemoteServer;
-use crate::servers::ToolFilter;
+use crate::servers::{McpServer, ToolFilter};
 
 /// Revisions mcp-ctl speaks over the `initialize` handshake, newest first.
 pub const HANDSHAKE_PROTOCOL_VERSIONS: &[&str] =
@@ -33,9 +33,52 @@ pub mod errors {
     pub const PARSE_ERROR: i64 = -32700;
     pub const INVALID_REQUEST: i64 = -32600;
     pub const METHOD_NOT_FOUND: i64 = -32601;
+    pub const INVALID_PARAMS: i64 = -32602;
     pub const INTERNAL_ERROR: i64 = -32603;
     /// Backend failures that are not JSON-RPC errors (timeouts, dead processes).
     pub const SERVER_ERROR: i64 = -32000;
+}
+
+/// Name of the built-in read-only catalog tool published by the hub.
+pub const CATALOG_TOOL_NAME: &str = "mcp_ctl_servers";
+
+/// The built-in catalog tool's definition, as returned by `tools/list`.
+fn catalog_tool_definition() -> Value {
+    json!({
+        "name": CATALOG_TOOL_NAME,
+        "description": "[mcp-ctl] List MCP servers served by this hub, their status, tool counts, and usage instructions. Pass `server` to inspect one server's full instructions and published tools.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "server": {
+                    "type": "string",
+                    "description": "Optional server name to inspect its full instructions and published tools."
+                }
+            },
+            "additionalProperties": false
+        },
+        "annotations": {
+            "title": "List MCP servers",
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        }
+    })
+}
+
+/// Capture the `initialize` result metadata the hub advertises to clients.
+pub(crate) fn handshake_metadata(result: &Value) -> (Option<String>, Option<Value>) {
+    let instructions = result
+        .get("instructions")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_string);
+    let server_info = result
+        .get("serverInfo")
+        .filter(|value| value.is_object())
+        .cloned();
+    (instructions, server_info)
 }
 
 /// Can we speak this revision at all?
@@ -157,6 +200,8 @@ pub struct ChildServer {
     rx: Arc<MessageQueue>,
     next_id: u64,
     tools: Vec<Value>,
+    instructions: Option<String>,
+    server_info: Option<Value>,
     /// Tool-call timeout; `None` waits as long as the tool takes.
     timeout: Option<Duration>,
     /// Messages dropped because nobody was draining the buffer. Reported if the
@@ -426,6 +471,8 @@ impl ChildServer {
             rx: queue,
             next_id: 1,
             tools: Vec::new(),
+            instructions: None,
+            server_info: None,
             timeout: timeouts.tool,
             dropped,
         };
@@ -599,6 +646,14 @@ impl ChildServer {
         self.tools.len()
     }
 
+    pub fn instructions(&self) -> Option<&str> {
+        self.instructions.as_deref()
+    }
+
+    pub fn server_info(&self) -> Option<&Value> {
+        self.server_info.as_ref()
+    }
+
     pub fn pid(&self) -> u32 {
         self.child.id()
     }
@@ -633,6 +688,10 @@ impl ChildServer {
             }),
             Some(timeout),
         )?;
+
+        let (instructions, server_info) = handshake_metadata(&result);
+        self.instructions = instructions;
+        self.server_info = server_info;
 
         let version = result
             .get("protocolVersion")
@@ -675,18 +734,44 @@ pub struct ServerStatus {
     pub stopped: bool,
 }
 
+/// How the hub advertises itself and what it exposes to clients.
+#[derive(Clone, Copy, Debug)]
+pub struct HubOptions {
+    /// Publish the built-in read-only `mcp_ctl_servers` catalog tool.
+    pub catalog_tool: bool,
+    /// True when the hub is reachable only locally and unauthenticated, so idle and
+    /// stopped servers may be advertised alongside running ones.
+    pub local_only: bool,
+}
+
+impl Default for HubOptions {
+    fn default() -> Self {
+        Self {
+            catalog_tool: true,
+            local_only: true,
+        }
+    }
+}
+
 /// The hub: every served backend, and the tool names they are published under.
 pub struct Hub {
     /// One lock over the whole relationship, so a backend, the names it publishes and the
     /// definitions clients see can never disagree. Each backend still has a lock of its
     /// own, so a slow tool call cannot stall the other servers.
     registry: RwLock<Registry>,
+    options: HubOptions,
     calls: AtomicU64,
+}
+
+/// Safe metadata about one enabled profile server, safe to advertise to clients.
+#[derive(Clone, Debug, Default)]
+struct ConfiguredServer {
+    description: Option<String>,
+    prefix: Option<String>,
 }
 
 /// What the hub knows: which backends exist, which tool names they publish, and the
 /// definitions `tools/list` hands out.
-#[derive(Default)]
 struct Registry {
     /// One entry per backend, keyed by its name in the profile file.
     backends: BTreeMap<String, Backend>,
@@ -694,6 +779,26 @@ struct Registry {
     routes: BTreeMap<String, ToolRoute>,
     /// Tool definitions exactly as `tools/list` returns them.
     tools: Vec<Value>,
+    /// Enabled profile servers, with only the metadata that is safe to advertise.
+    configured: BTreeMap<String, ConfiguredServer>,
+    /// Reserve `mcp_ctl_servers` so a backend tool cannot shadow the catalog tool.
+    catalog_tool: bool,
+    /// Whether `sync_catalog` has supplied the profile's server set, so non-running
+    /// backends absent from it can be hidden from the advertised catalogue.
+    catalog_synced: bool,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            backends: BTreeMap::new(),
+            routes: BTreeMap::new(),
+            tools: Vec::new(),
+            configured: BTreeMap::new(),
+            catalog_tool: true,
+            catalog_synced: false,
+        }
+    }
 }
 
 impl Registry {
@@ -718,8 +823,10 @@ impl Registry {
             {
                 continue;
             }
+            let reserve_catalog = self.catalog_tool;
             let exposed = exposed_tool_name(name, prefix, original, |candidate| {
-                self.routes.contains_key(candidate)
+                (reserve_catalog && candidate == CATALOG_TOOL_NAME)
+                    || self.routes.contains_key(candidate)
             });
             if exposed != original {
                 renamed.push(format!("{original} -> {exposed}"));
@@ -727,6 +834,26 @@ impl Registry {
             let mut definition = tool.clone();
             if let Some(object) = definition.as_object_mut() {
                 object.insert("name".to_string(), json!(exposed));
+                let tag = format!("[{name}]");
+                let description = match tool.get("description").and_then(Value::as_str) {
+                    Some(existing) => {
+                        let trimmed = existing.trim_start();
+                        if trimmed.is_empty() {
+                            tag
+                        } else if let Some(rest) = trimmed.strip_prefix(&tag) {
+                            let rest = rest.trim_start();
+                            if rest.is_empty() {
+                                tag
+                            } else {
+                                format!("{tag} {rest}")
+                            }
+                        } else {
+                            format!("{tag} {trimmed}")
+                        }
+                    }
+                    None => tag,
+                };
+                object.insert("description".to_string(), json!(description));
             }
             self.routes.insert(
                 exposed,
@@ -768,6 +895,10 @@ struct Backend {
     /// The backend's process id, so it can be stopped even if the lock is busy. Zero
     /// for a remote server, which has no process to signal.
     pid: u32,
+    prefix: Option<String>,
+    description: Option<String>,
+    instructions: Option<String>,
+    server_info: Option<Value>,
 }
 
 /// What a backend is: a local process, or a remote endpoint reached over HTTP.
@@ -813,6 +944,172 @@ struct ToolRoute {
     tool: String,
 }
 
+/// Longest summary shown in hub instructions and the roster text before truncation.
+const SUMMARY_MAX_CHARS: usize = 160;
+
+/// Collapse all whitespace in a summary to single spaces, then truncate on a char boundary.
+fn summarize(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= SUMMARY_MAX_CHARS {
+        return collapsed;
+    }
+    let mut truncated: String = collapsed.chars().take(SUMMARY_MAX_CHARS - 3).collect();
+    truncated.push_str("...");
+    truncated
+}
+
+/// Whether a summary would be truncated, measured before truncation.
+fn exceeds_summary_limit(text: &str) -> bool {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .count()
+        > SUMMARY_MAX_CHARS
+}
+
+/// Collapse any embedded whitespace so a value cannot break a single line.
+fn single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_markdown_rule(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.len() >= 3 && (trimmed.chars().all(|c| c == '-') || trimmed.chars().all(|c| c == '='))
+}
+
+/// First meaningful line of backend instructions: skip headings and rules, falling back
+/// to the first heading's text when nothing else is left.
+fn first_meaningful_instruction_line(instructions: &str) -> Option<String> {
+    let lines: Vec<&str> = instructions
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if let Some(line) = lines
+        .iter()
+        .find(|line| !line.starts_with('#') && !is_markdown_rule(line))
+    {
+        return Some((*line).to_string());
+    }
+    if let Some(line) = lines.iter().find(|line| line.starts_with('#')) {
+        return Some(line.trim_start_matches('#').trim().to_string())
+            .filter(|line| !line.is_empty());
+    }
+    None
+}
+
+fn prefix_suffix(prefix: Option<&str>) -> String {
+    match prefix {
+        Some(prefix) if !prefix.is_empty() => format!(", prefix: {prefix}_"),
+        _ => String::new(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServerState {
+    Running,
+    Idle,
+    Stopped,
+    Exited,
+}
+
+impl ServerState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Idle => "idle",
+            Self::Stopped => "stopped",
+            Self::Exited => "exited",
+        }
+    }
+}
+
+/// A point-in-time, privacy-filtered view of one server for instructions and the catalog.
+struct ServerView {
+    name: String,
+    state: ServerState,
+    tool_count: usize,
+    prefix: Option<String>,
+    description: Option<String>,
+    instructions: Option<String>,
+    server_info: Option<Value>,
+    tools: Vec<String>,
+}
+
+fn resolve_summary(view: &ServerView) -> Option<String> {
+    if let Some(description) = view.description.as_deref()
+        && !description.trim().is_empty()
+    {
+        return Some(summarize(description));
+    }
+    if let Some(instructions) = &view.instructions
+        && let Some(line) = first_meaningful_instruction_line(instructions)
+    {
+        return Some(summarize(&line));
+    }
+    if let Some(info) = &view.server_info {
+        if let Some(title) = info
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            && !title.eq_ignore_ascii_case(&view.name)
+        {
+            return Some(summarize(title));
+        }
+        if let Some(info_name) = info
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            && !info_name.eq_ignore_ascii_case(&view.name)
+        {
+            return Some(summarize(info_name));
+        }
+    }
+    if view.state == ServerState::Running && !view.tools.is_empty() {
+        let sample = view
+            .tools
+            .iter()
+            .take(5)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let summary = if view.tools.len() > 5 {
+            format!("Tools: {sample} (+{} more)", view.tools.len() - 5)
+        } else {
+            format!("Tools: {sample}")
+        };
+        return Some(summarize(&summary));
+    }
+    None
+}
+
+fn needs_full_instructions_note(view: &ServerView, catalog_tool: bool) -> bool {
+    if !catalog_tool {
+        return false;
+    }
+    let Some(instructions) = &view.instructions else {
+        return false;
+    };
+    if view
+        .description
+        .as_deref()
+        .is_some_and(|description| !description.trim().is_empty())
+    {
+        return true;
+    }
+    let non_empty_lines = instructions
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    if non_empty_lines > 1 {
+        return true;
+    }
+    first_meaningful_instruction_line(instructions).is_some_and(|line| exceeds_summary_limit(&line))
+}
+
 impl Default for Hub {
     fn default() -> Self {
         Self::new()
@@ -828,6 +1125,7 @@ pub struct BackendSpec<'a> {
     pub env: &'a [(String, String)],
     pub env_clear: bool,
     pub prefix: Option<&'a str>,
+    pub description: Option<&'a str>,
     pub filter: Option<&'a ToolFilter>,
     pub timeouts: BackendTimeouts,
 }
@@ -840,14 +1138,23 @@ pub struct RemoteSpec<'a> {
     /// `None` when the profile supplies its own credential (or opts out of auth).
     pub oauth: Option<oauth::Client>,
     pub prefix: Option<&'a str>,
+    pub description: Option<&'a str>,
     pub filter: Option<&'a ToolFilter>,
     pub timeouts: BackendTimeouts,
 }
 
 impl Hub {
     pub fn new() -> Self {
+        Self::with_options(HubOptions::default())
+    }
+
+    pub fn with_options(options: HubOptions) -> Self {
         Self {
-            registry: RwLock::new(Registry::default()),
+            registry: RwLock::new(Registry {
+                catalog_tool: options.catalog_tool,
+                ..Registry::default()
+            }),
+            options,
             calls: AtomicU64::new(0),
         }
     }
@@ -865,6 +1172,8 @@ impl Hub {
         )?;
         let available = server.tool_count();
         let pid = server.pid();
+        let instructions = server.instructions().map(str::to_string);
+        let server_info = server.server_info().cloned();
 
         // Publishing and registering happen under one lock, so the routes, the definitions
         // and the backend itself can never disagree.
@@ -883,6 +1192,13 @@ impl Hub {
             }
             let (published, renamed) =
                 registry.publish(spec.name, spec.prefix, spec.filter, &server.tools);
+            let configured = registry.configured.get(spec.name);
+            let description = spec
+                .description
+                .map(str::to_string)
+                .or_else(|| configured.and_then(|entry| entry.description.clone()));
+            // Mirror the prefix `publish` actually used, not a newer configured one.
+            let prefix = spec.prefix.map(str::to_string);
             registry.backends.insert(
                 spec.name.to_string(),
                 Backend {
@@ -891,6 +1207,10 @@ impl Hub {
                     alive: true,
                     stopped: false,
                     pid,
+                    prefix,
+                    description,
+                    instructions,
+                    server_info,
                 },
             );
             (published, renamed)
@@ -906,6 +1226,8 @@ impl Hub {
             RemoteServer::connect(spec.name, spec.url, spec.headers, spec.oauth, spec.timeouts)?;
         let available = server.tools().len();
         let definitions = server.tools().to_vec();
+        let instructions = server.instructions().map(str::to_string);
+        let server_info = server.server_info().cloned();
 
         let (published, renamed) = {
             let mut registry = write_lock(&self.registry);
@@ -920,6 +1242,13 @@ impl Hub {
             }
             let (published, renamed) =
                 registry.publish(spec.name, spec.prefix, spec.filter, &definitions);
+            let configured = registry.configured.get(spec.name);
+            let description = spec
+                .description
+                .map(str::to_string)
+                .or_else(|| configured.and_then(|entry| entry.description.clone()));
+            // Mirror the prefix `publish` actually used, not a newer configured one.
+            let prefix = spec.prefix.map(str::to_string);
             registry.backends.insert(
                 spec.name.to_string(),
                 Backend {
@@ -929,6 +1258,10 @@ impl Hub {
                     stopped: false,
                     // No process to signal; shutdown goes through the session instead.
                     pid: 0,
+                    prefix,
+                    description,
+                    instructions,
+                    server_info,
                 },
             );
             (published, renamed)
@@ -936,6 +1269,398 @@ impl Hub {
 
         self.report(spec.name, spec.prefix, available, published, &renamed);
         Ok(published)
+    }
+
+    /// Refresh the safe catalogue metadata advertised to clients from the profile.
+    ///
+    /// Only enabled servers and only description/prefix are kept: commands, arguments,
+    /// URLs, paths and environment variable names never enter the advertised catalogue.
+    pub fn sync_catalog(&self, servers: &BTreeMap<String, McpServer>) {
+        let configured: BTreeMap<String, ConfiguredServer> = servers
+            .iter()
+            .filter(|(_, server)| server.enabled)
+            .map(|(name, server)| {
+                (
+                    name.clone(),
+                    ConfiguredServer {
+                        description: server.description.clone(),
+                        prefix: server.prefix.clone(),
+                    },
+                )
+            })
+            .collect();
+        let mut registry = write_lock(&self.registry);
+        registry.configured = configured;
+        registry.catalog_synced = true;
+        let Registry {
+            backends,
+            configured: catalog,
+            ..
+        } = &mut *registry;
+        for (name, backend) in backends.iter_mut() {
+            if let Some(entry) = catalog.get(name) {
+                backend.description = entry.description.clone();
+                // A running backend's published routes still carry its startup prefix;
+                // update the advertised prefix only once it is no longer running.
+                if !backend.alive {
+                    backend.prefix = entry.prefix.clone();
+                }
+            }
+        }
+    }
+
+    /// The servers visible to a client under the hub's privacy setting, sorted by name.
+    fn visible_servers(&self) -> Vec<ServerView> {
+        let registry = read_lock(&self.registry);
+        let local_only = self.options.local_only;
+        let names: BTreeSet<String> = registry
+            .backends
+            .keys()
+            .cloned()
+            .chain(registry.configured.keys().cloned())
+            .collect();
+        let mut views = Vec::new();
+        for name in names {
+            let backend = registry.backends.get(&name);
+            let configured = registry.configured.get(&name);
+            let state = match backend {
+                Some(backend) if backend.alive => ServerState::Running,
+                Some(backend) if backend.stopped => ServerState::Stopped,
+                Some(_) => ServerState::Exited,
+                None => ServerState::Idle,
+            };
+            if !local_only && state != ServerState::Running {
+                continue;
+            }
+            if registry.catalog_synced
+                && state != ServerState::Running
+                && !registry.configured.contains_key(&name)
+            {
+                continue;
+            }
+            let tools = if state == ServerState::Running {
+                registry
+                    .routes
+                    .iter()
+                    .filter(|(_, route)| route.server == name)
+                    .map(|(exposed, _)| exposed.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let tool_count = if state == ServerState::Running {
+                backend.map_or(0, |backend| backend.tools)
+            } else {
+                0
+            };
+            views.push(ServerView {
+                name: name.clone(),
+                state,
+                tool_count,
+                prefix: match backend {
+                    Some(backend) => backend.prefix.clone(),
+                    None => configured.and_then(|entry| entry.prefix.clone()),
+                },
+                description: backend
+                    .and_then(|backend| backend.description.clone())
+                    .or_else(|| configured.and_then(|entry| entry.description.clone())),
+                instructions: backend.and_then(|backend| backend.instructions.clone()),
+                server_info: backend.and_then(|backend| backend.server_info.clone()),
+                tools,
+            });
+        }
+        views
+    }
+
+    /// Hub `instructions` summarizing visible servers for both `initialize` and
+    /// `server/discover`. `None` only when the hub has no visible servers at all.
+    fn synthesized_instructions(&self) -> Option<String> {
+        let visible = self.visible_servers();
+        if visible.is_empty() {
+            return None;
+        }
+        let running: Vec<&ServerView> = visible
+            .iter()
+            .filter(|view| view.state == ServerState::Running)
+            .collect();
+        let mut line = if running.is_empty() {
+            "MCP hub serving 0 active servers".to_string()
+        } else {
+            let items = running
+                .iter()
+                .map(|view| {
+                    let prefix = view.prefix.as_deref().map(single_line);
+                    format!(
+                        "{} ({} tool(s){})",
+                        single_line(&view.name),
+                        view.tool_count,
+                        prefix_suffix(prefix.as_deref())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("MCP hub serving {} server(s): {items}", running.len())
+        };
+        if self.options.local_only {
+            for (state, label) in [
+                (ServerState::Idle, "idle"),
+                (ServerState::Stopped, "stopped"),
+                (ServerState::Exited, "exited"),
+            ] {
+                let names: Vec<String> = visible
+                    .iter()
+                    .filter(|view| view.state == state)
+                    .map(|view| single_line(&view.name))
+                    .collect();
+                if !names.is_empty() {
+                    line.push_str(&format!("; {label}: {}", names.join(", ")));
+                }
+            }
+        }
+        if self.options.catalog_tool {
+            line.push_str(
+                ". Tool descriptions start with [server]; call mcp_ctl_servers for server details and usage instructions.",
+            );
+        } else {
+            line.push_str(". Tool descriptions start with [server].");
+        }
+
+        let mut lines = vec![line];
+        for view in visible
+            .iter()
+            .filter(|view| view.state == ServerState::Running)
+        {
+            let mut bullet = format!(
+                "- {} (running, {} tool(s){})",
+                view.name,
+                view.tool_count,
+                prefix_suffix(view.prefix.as_deref())
+            );
+            if let Some(summary) = resolve_summary(view) {
+                bullet.push_str(": ");
+                bullet.push_str(&summary);
+            }
+            if needs_full_instructions_note(view, self.options.catalog_tool) {
+                bullet.push_str(" (full instructions via mcp_ctl_servers)");
+            }
+            lines.push(bullet);
+        }
+        if self.options.local_only {
+            for view in visible
+                .iter()
+                .filter(|view| view.state != ServerState::Running)
+            {
+                let mut bullet = format!(
+                    "- {} ({}{})",
+                    view.name,
+                    view.state.as_str(),
+                    prefix_suffix(view.prefix.as_deref())
+                );
+                if let Some(summary) = resolve_summary(view) {
+                    bullet.push_str(": ");
+                    bullet.push_str(&summary);
+                }
+                bullet.push_str(&format!(
+                    " — start locally with: mcp-ctl server start {}",
+                    view.name
+                ));
+                lines.push(bullet);
+            }
+        }
+        Some(lines.join("\n"))
+    }
+
+    fn catalog_call(&self, id: Value, params: &Value) -> Value {
+        let arguments = match params.get("arguments") {
+            None | Some(Value::Null) => json!({}),
+            Some(value @ Value::Object(_)) => value.clone(),
+            Some(_) => {
+                return rpc_error(
+                    id,
+                    errors::INVALID_PARAMS,
+                    "arguments must be an object".to_string(),
+                );
+            }
+        };
+        let Some(object) = arguments.as_object() else {
+            unreachable!("the match above accepts only JSON objects")
+        };
+        for key in object.keys() {
+            if key != "server" {
+                return rpc_error(
+                    id,
+                    errors::INVALID_PARAMS,
+                    format!("unknown argument '{key}'"),
+                );
+            }
+        }
+        let target = match object.get("server") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            Some(_) => {
+                return rpc_error(
+                    id,
+                    errors::INVALID_PARAMS,
+                    "argument 'server' must be a string or null".to_string(),
+                );
+            }
+        };
+
+        let visible = self.visible_servers();
+        let Some(target) = target else {
+            let (text, structured) = self.catalog_roster(&visible);
+            return rpc_result(
+                id,
+                json!({
+                    "content": [{ "type": "text", "text": text }],
+                    "structuredContent": structured
+                }),
+            );
+        };
+        let Some(view) = visible.iter().find(|view| view.name == target) else {
+            let available = if visible.is_empty() {
+                "none".to_string()
+            } else {
+                visible
+                    .iter()
+                    .map(|view| view.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            return rpc_result(
+                id,
+                json!({
+                    "isError": true,
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Unknown server '{target}'. Available servers: {available}")
+                    }]
+                }),
+            );
+        };
+        let (text, structured) = self.catalog_drilldown(view);
+        rpc_result(
+            id,
+            json!({
+                "content": [{ "type": "text", "text": text }],
+                "structuredContent": structured
+            }),
+        )
+    }
+
+    fn catalog_roster(&self, visible: &[ServerView]) -> (String, Value) {
+        let servers: Vec<Value> = visible
+            .iter()
+            .map(|view| {
+                json!({
+                    "name": view.name.clone(),
+                    "status": view.state.as_str(),
+                    "tool_count": view.tool_count,
+                    "prefix": view.prefix.clone(),
+                    "summary": resolve_summary(view),
+                    "has_instructions": view.instructions.is_some()
+                })
+            })
+            .collect();
+        let start_hint = (self.options.local_only
+            && visible
+                .iter()
+                .any(|view| view.state != ServerState::Running))
+        .then_some("Start an idle or stopped server locally with: mcp-ctl server start <name>");
+        let mut structured = json!({ "servers": servers });
+        if let Some(hint) = start_hint {
+            structured["start_hint"] = json!(hint);
+        }
+
+        let mut lines = Vec::new();
+        if visible.is_empty() {
+            lines.push("No servers are currently served by this hub.".to_string());
+        } else {
+            for view in visible {
+                let count = if view.state == ServerState::Running {
+                    format!(", {} tool(s)", view.tool_count)
+                } else {
+                    String::new()
+                };
+                let summary = resolve_summary(view)
+                    .map(|summary| format!(": {summary}"))
+                    .unwrap_or_default();
+                let instructions_hint = view
+                    .instructions
+                    .as_ref()
+                    .map(|_| format!(" (full instructions: pass server=\"{}\")", view.name))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "- {} ({}{count}{}){summary}{instructions_hint}",
+                    view.name,
+                    view.state.as_str(),
+                    prefix_suffix(view.prefix.as_deref())
+                ));
+            }
+        }
+        if let Some(hint) = start_hint {
+            lines.push(hint.to_string());
+        }
+        (lines.join("\n"), structured)
+    }
+
+    fn catalog_drilldown(&self, view: &ServerView) -> (String, Value) {
+        let description = view
+            .description
+            .as_deref()
+            .filter(|description| !description.trim().is_empty())
+            .map(str::to_string);
+        let start_command = (self.options.local_only && view.state != ServerState::Running)
+            .then(|| format!("mcp-ctl server start {}", view.name));
+        let mut structured = json!({
+            "name": view.name.clone(),
+            "status": view.state.as_str(),
+            "tool_count": view.tool_count,
+            "prefix": view.prefix.clone(),
+            "description": description.clone(),
+            "instructions": view.instructions.clone(),
+            "serverInfo": view.server_info.clone(),
+            "tools": view.tools.clone()
+        });
+        if let Some(command) = &start_command {
+            structured["start_command"] = json!(command);
+        }
+
+        let mut lines = vec![format!(
+            "{} ({}, {} tool(s))",
+            view.name,
+            view.state.as_str(),
+            view.tool_count
+        )];
+        if let Some(prefix) = view.prefix.as_deref().filter(|prefix| !prefix.is_empty()) {
+            lines.push(format!("prefix: {prefix}_"));
+        }
+        if let Some(description) = &description {
+            lines.push(format!("description: {description}"));
+        }
+        if let Some(server_info) = &view.server_info {
+            lines.push(format!("serverInfo: {server_info}"));
+        }
+        if let Some(instructions) = &view.instructions {
+            lines.push("instructions:".to_string());
+            lines.push(instructions.clone());
+        }
+        if view.state == ServerState::Running && !view.tools.is_empty() {
+            lines.push(format!("tools: {}", view.tools.join(", ")));
+        } else {
+            lines.push("tools: none".to_string());
+        }
+        if let Some(command) = &start_command {
+            lines.push(format!("start_command: {command}"));
+        }
+        (lines.join("\n"), structured)
     }
 
     fn report(
@@ -998,7 +1723,11 @@ impl Hub {
             "server/discover" => Some(self.discover(id)),
             "ping" => Some(rpc_result(id, json!({}))),
             "tools/list" => {
-                let tools = read_lock(&self.registry).tools.clone();
+                let mut tools = Vec::new();
+                if self.options.catalog_tool {
+                    tools.push(catalog_tool_definition());
+                }
+                tools.extend(read_lock(&self.registry).tools.iter().cloned());
                 Some(rpc_result(id, json!({ "tools": tools })))
             }
             "tools/call" => Some(self.tools_call(id, &params)),
@@ -1013,14 +1742,15 @@ impl Hub {
     /// Answer `initialize`, negotiating the revision the client asked for.
     fn initialize(&self, id: Value, params: &Value) -> Value {
         let requested = params.get("protocolVersion").and_then(Value::as_str);
-        rpc_result(
-            id,
-            json!({
-                "protocolVersion": negotiate_protocol_version(requested),
-                "capabilities": capabilities(),
-                "serverInfo": server_info()
-            }),
-        )
+        let mut result = json!({
+            "protocolVersion": negotiate_protocol_version(requested),
+            "capabilities": capabilities(),
+            "serverInfo": server_info()
+        });
+        if let Some(instructions) = self.synthesized_instructions() {
+            result["instructions"] = json!(instructions);
+        }
+        rpc_result(id, result)
     }
 
     fn discover(&self, id: Value) -> Value {
@@ -1029,14 +1759,15 @@ impl Hub {
             .chain(MODERN_PROTOCOL_VERSIONS)
             .copied()
             .collect();
-        rpc_result(
-            id,
-            json!({
-                "supportedVersions": versions,
-                "capabilities": capabilities(),
-                "_meta": { "io.modelcontextprotocol/serverInfo": server_info() }
-            }),
-        )
+        let mut result = json!({
+            "supportedVersions": versions,
+            "capabilities": capabilities(),
+            "_meta": { "io.modelcontextprotocol/serverInfo": server_info() }
+        });
+        if let Some(instructions) = self.synthesized_instructions() {
+            result["instructions"] = json!(instructions);
+        }
+        rpc_result(id, result)
     }
 
     fn tools_call(&self, id: Value, params: &Value) -> Value {
@@ -1044,6 +1775,10 @@ impl Hub {
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or_default();
+
+        if self.options.catalog_tool && tool == CATALOG_TOOL_NAME {
+            return self.catalog_call(id, params);
+        }
 
         // Resolve the route and clone the backend handle under one read, then release the
         // registry before touching a backend: locks are never held nested, which is what
@@ -1155,7 +1890,13 @@ impl Hub {
         let mut gone = Vec::new();
         {
             let mut registry = write_lock(&self.registry);
-            for (name, backend) in registry.backends.iter_mut() {
+            let Registry {
+                backends,
+                configured,
+                catalog_synced,
+                ..
+            } = &mut *registry;
+            for (name, backend) in backends.iter_mut() {
                 if !backend.alive {
                     continue;
                 }
@@ -1168,6 +1909,11 @@ impl Hub {
                     .and_then(|mut server| server.exited_status());
                 if let Some(status) = exited {
                     backend.alive = false;
+                    if *catalog_synced {
+                        let entry = configured.get(name);
+                        backend.prefix = entry.and_then(|entry| entry.prefix.clone());
+                        backend.description = entry.and_then(|entry| entry.description.clone());
+                    }
                     gone.push((name.clone(), status));
                 }
             }
@@ -1177,8 +1923,7 @@ impl Hub {
 
             // Withdraw what the dead backends published: their routes, and the definitions
             // that went with them.
-            let dead: BTreeSet<String> = registry
-                .backends
+            let dead: BTreeSet<String> = backends
                 .iter()
                 .filter(|(_, backend)| !backend.alive)
                 .map(|(name, _)| name.clone())
@@ -1197,7 +1942,13 @@ impl Hub {
     pub fn stop_backend(&self, name: &str) -> Result<bool> {
         let (server, pid) = {
             let mut registry = write_lock(&self.registry);
-            let Some(backend) = registry.backends.get_mut(name) else {
+            let Registry {
+                backends,
+                configured,
+                catalog_synced,
+                ..
+            } = &mut *registry;
+            let Some(backend) = backends.get_mut(name) else {
                 bail!("'{name}' is not served by this hub");
             };
             if !backend.alive {
@@ -1207,6 +1958,11 @@ impl Hub {
             let pid = backend.pid;
             backend.alive = false;
             backend.stopped = true;
+            if *catalog_synced {
+                let entry = configured.get(name);
+                backend.prefix = entry.and_then(|entry| entry.prefix.clone());
+                backend.description = entry.and_then(|entry| entry.description.clone());
+            }
             // Nothing may point at the backend before it is stopped, or a call could
             // arrive for a process that is on its way out.
             registry.withdraw(&BTreeSet::from([name.to_string()]));
@@ -1499,5 +2255,336 @@ mod tests {
         assert!(!hub.knows("alpha"));
         // Stopping something this hub never had is reported rather than ignored.
         assert!(hub.stop_backend("alpha").is_err());
+    }
+
+    #[test]
+    fn tool_descriptions_are_tagged_with_the_profile_server_name() {
+        let mut registry = Registry::default();
+        let definitions = vec![
+            json!({ "name": "click", "description": "Click an element" }),
+            json!({ "name": "kept", "description": "[chrome-devtools-lounge] already tagged" }),
+            json!({ "name": "indented", "description": "  [chrome-devtools-lounge] already tagged" }),
+            json!({ "name": "glued", "description": "[chrome-devtools-lounge]already tagged" }),
+            json!({ "name": "different", "description": "[chrome-devtools-lounge-2] other tag" }),
+            json!({ "name": "bare" }),
+            json!({ "name": "blank", "description": "  \n\t " }),
+            json!({ "name": "null", "description": null }),
+        ];
+        registry.publish("chrome-devtools-lounge", Some("lounge"), None, &definitions);
+        let description = |registry: &Registry, name: &str| {
+            registry
+                .tools
+                .iter()
+                .find(|tool| tool["name"] == json!(name))
+                .and_then(|tool| tool["description"].as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| panic!("missing tool {name}"))
+        };
+        assert_eq!(
+            description(&registry, "lounge_click"),
+            "[chrome-devtools-lounge] Click an element"
+        );
+        assert_eq!(
+            description(&registry, "lounge_kept"),
+            "[chrome-devtools-lounge] already tagged"
+        );
+        assert_eq!(
+            description(&registry, "lounge_indented"),
+            "[chrome-devtools-lounge] already tagged"
+        );
+        assert_eq!(
+            description(&registry, "lounge_glued"),
+            "[chrome-devtools-lounge] already tagged"
+        );
+        assert_eq!(
+            description(&registry, "lounge_different"),
+            "[chrome-devtools-lounge] [chrome-devtools-lounge-2] other tag"
+        );
+        assert_eq!(
+            description(&registry, "lounge_bare"),
+            "[chrome-devtools-lounge]"
+        );
+        assert_eq!(
+            description(&registry, "lounge_blank"),
+            "[chrome-devtools-lounge]"
+        );
+        assert_eq!(
+            description(&registry, "lounge_null"),
+            "[chrome-devtools-lounge]"
+        );
+
+        let mut registry = Registry::default();
+        registry.publish(
+            "alpha",
+            None,
+            None,
+            &[
+                json!({ "name": "exact", "description": "[alpha]" }),
+                json!({ "name": "prefix", "description": "[alpha-2] foo" }),
+                json!({ "name": "spaced", "description": "  [alpha]  already" }),
+            ],
+        );
+        assert_eq!(description(&registry, "exact"), "[alpha]");
+        assert_eq!(description(&registry, "prefix"), "[alpha] [alpha-2] foo");
+        assert_eq!(description(&registry, "spaced"), "[alpha] already");
+    }
+
+    #[test]
+    fn handshake_metadata_preserves_exact_instructions() {
+        let result = json!({
+            "instructions": "  # Title\nBody  \n",
+            "serverInfo": { "name": "alpha" }
+        });
+        let (instructions, server_info) = handshake_metadata(&result);
+        assert_eq!(instructions.as_deref(), Some("  # Title\nBody  \n"));
+        assert_eq!(server_info, Some(json!({ "name": "alpha" })));
+        assert_eq!(
+            handshake_metadata(&json!({ "instructions": "  \n\t " })).0,
+            None
+        );
+    }
+
+    #[test]
+    fn the_catalog_tool_name_is_reserved_only_when_enabled() {
+        let definitions = vec![json!({
+            "name": CATALOG_TOOL_NAME,
+            "description": "A backend tool with the reserved name"
+        })];
+        let mut registry = Registry::default();
+        registry.publish("alpha", None, None, &definitions);
+        assert!(registry.routes.contains_key("alpha_mcp_ctl_servers"));
+        assert!(!registry.routes.contains_key(CATALOG_TOOL_NAME));
+        let tool = registry
+            .tools
+            .iter()
+            .find(|tool| tool["name"] == json!("alpha_mcp_ctl_servers"))
+            .expect("renamed tool");
+        assert_eq!(
+            tool["description"],
+            json!("[alpha] A backend tool with the reserved name")
+        );
+
+        let mut registry = Registry {
+            catalog_tool: false,
+            ..Registry::default()
+        };
+        registry.publish("alpha", None, None, &definitions);
+        assert!(registry.routes.contains_key(CATALOG_TOOL_NAME));
+    }
+
+    #[test]
+    fn summaries_skip_headings_and_rules_and_truncate_on_char_boundaries() {
+        assert_eq!(
+            first_meaningful_instruction_line("# Title\n\n---\nDo the thing\nmore detail"),
+            Some("Do the thing".to_string())
+        );
+        assert_eq!(
+            first_meaningful_instruction_line("# Only Heading\n## Second"),
+            Some("Only Heading".to_string())
+        );
+        assert_eq!(
+            first_meaningful_instruction_line("# Title\n---"),
+            Some("Title".to_string())
+        );
+        assert_eq!(first_meaningful_instruction_line("---\n==="), None);
+
+        let long = "é".repeat(200);
+        let summary = summarize(&long);
+        assert_eq!(summary.chars().count(), SUMMARY_MAX_CHARS);
+        assert!(summary.ends_with("..."));
+        assert_eq!(summarize("  a\n\tb  "), "a b");
+        assert!(!exceeds_summary_limit(&"a".repeat(SUMMARY_MAX_CHARS)));
+        assert!(exceeds_summary_limit(&"a".repeat(SUMMARY_MAX_CHARS + 1)));
+    }
+
+    #[test]
+    fn a_long_single_line_instruction_needs_the_full_instructions_note() {
+        let view = ServerView {
+            name: "alpha".to_string(),
+            state: ServerState::Running,
+            tool_count: 1,
+            prefix: None,
+            description: None,
+            instructions: Some("x".repeat(SUMMARY_MAX_CHARS + 1)),
+            server_info: None,
+            tools: vec!["alpha_echo".to_string()],
+        };
+        assert!(needs_full_instructions_note(&view, true));
+        assert!(!needs_full_instructions_note(&view, false));
+        assert!(!needs_full_instructions_note(
+            &ServerView {
+                instructions: Some("x".repeat(SUMMARY_MAX_CHARS)),
+                ..view
+            },
+            true
+        ));
+    }
+
+    #[test]
+    fn the_first_instruction_line_never_contains_a_newline() {
+        let servers = configured(&[("bad\nname", json!({ "command": "true", "serve": false }))]);
+        let hub = Hub::new();
+        hub.sync_catalog(&servers);
+        let response = hub
+            .handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }))
+            .expect("a request must be answered");
+        let instructions = response["result"]["instructions"].as_str().unwrap();
+        let first_line = instructions.lines().next().unwrap();
+        assert!(first_line.contains("idle: bad name"), "{first_line}");
+    }
+
+    fn configured(entries: &[(&str, Value)]) -> BTreeMap<String, McpServer> {
+        entries
+            .iter()
+            .map(|(name, value)| {
+                (
+                    (*name).to_string(),
+                    serde_json::from_value(value.clone()).expect("a valid server entry"),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn idle_servers_are_advertised_only_when_local() {
+        let servers = configured(&[
+            ("alpha", json!({ "command": "true", "serve": false })),
+            (
+                "beta",
+                json!({ "command": "true", "description": "Beta tooling" }),
+            ),
+            (
+                "disabled",
+                json!({ "command": "true", "enabled": false, "description": "Hidden" }),
+            ),
+        ]);
+        let hub = Hub::new();
+        hub.sync_catalog(&servers);
+        let response = hub
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {}
+            }))
+            .expect("a request must be answered");
+        let instructions = response["result"]["instructions"]
+            .as_str()
+            .expect("local hub instructions");
+        assert!(
+            instructions.starts_with(
+                "MCP hub serving 0 active servers; idle: alpha, beta. Tool descriptions start with [server]; call mcp_ctl_servers for server details and usage instructions."
+            ),
+            "{instructions}"
+        );
+        assert!(
+            instructions
+                .contains("- alpha (idle) — start locally with: mcp-ctl server start alpha"),
+            "{instructions}"
+        );
+        assert!(
+            instructions.contains(
+                "- beta (idle): Beta tooling — start locally with: mcp-ctl server start beta"
+            ),
+            "{instructions}"
+        );
+        assert!(!instructions.contains("disabled"), "{instructions}");
+
+        let discover = hub
+            .handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "server/discover" }))
+            .expect("a request must be answered");
+        assert_eq!(discover["result"]["instructions"], json!(instructions));
+
+        let exposed = Hub::with_options(HubOptions {
+            catalog_tool: true,
+            local_only: false,
+        });
+        exposed.sync_catalog(&servers);
+        let response = exposed
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "initialize",
+                "params": {}
+            }))
+            .expect("a request must be answered");
+        assert!(response["result"].get("instructions").is_none());
+        let discover = exposed
+            .handle(&json!({ "jsonrpc": "2.0", "id": 4, "method": "server/discover" }))
+            .expect("a request must be answered");
+        assert!(discover["result"].get("instructions").is_none());
+
+        let roster = exposed
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": CATALOG_TOOL_NAME, "arguments": {} }
+            }))
+            .expect("a request must be answered");
+        assert_eq!(roster["result"]["structuredContent"]["servers"], json!([]));
+        assert!(
+            roster["result"]["structuredContent"]
+                .get("start_hint")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn catalog_tool_is_listed_read_only_validates_arguments_and_can_be_disabled() {
+        let hub = Hub::new();
+        let listing = hub
+            .handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .expect("a request must be answered");
+        let tools = listing["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], json!(CATALOG_TOOL_NAME));
+        assert_eq!(tools[0]["annotations"]["readOnlyHint"], json!(true));
+        assert_eq!(hub.tool_count(), 0);
+
+        let invalid = |arguments: Value| {
+            let response = hub
+                .handle(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": CATALOG_TOOL_NAME, "arguments": arguments }
+                }))
+                .expect("a request must be answered");
+            assert_eq!(response["error"]["code"], json!(errors::INVALID_PARAMS));
+        };
+        invalid(json!([]));
+        invalid(json!({ "other": true }));
+        invalid(json!({ "server": 5 }));
+
+        let unknown = hub
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": CATALOG_TOOL_NAME, "arguments": { "server": "nope" } }
+            }))
+            .expect("a request must be answered");
+        assert_eq!(unknown["result"]["isError"], json!(true));
+        let text = unknown["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Unknown server 'nope'"), "{text}");
+
+        let disabled = Hub::with_options(HubOptions {
+            catalog_tool: false,
+            local_only: true,
+        });
+        let listing = disabled
+            .handle(&json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }))
+            .expect("a request must be answered");
+        assert_eq!(listing["result"]["tools"], json!([]));
+        let call = disabled
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": CATALOG_TOOL_NAME, "arguments": {} }
+            }))
+            .expect("a request must be answered");
+        assert_eq!(call["error"]["code"], json!(errors::METHOD_NOT_FOUND));
     }
 }

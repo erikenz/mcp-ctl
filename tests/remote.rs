@@ -210,7 +210,11 @@ fn tool_names(response: &HttpResponse) -> Vec<String> {
 
 #[test]
 fn a_remote_server_signs_in_and_is_served_over_sse() {
-    let fake = FakeOAuth::start(&["--reject-first-token"]);
+    let fake = FakeOAuth::start(&[
+        "--reject-first-token",
+        "--instructions",
+        "Remote intro line\nSecond detailed line",
+    ]);
     let sandbox = Sandbox::new("remote-oauth");
     sandbox.mcp_json(&format!(r#"{{ "mcpServers": {{ {} }} }}"#, fake.entry("")));
 
@@ -262,11 +266,52 @@ fn a_remote_server_signs_in_and_is_served_over_sse() {
 
     let response = initialize(hub);
     assert_eq!(response.status, 200, "{}", response.body);
+    let instructions = response.json()["result"]["instructions"]
+        .as_str()
+        .expect("remote instructions are advertised")
+        .to_string();
+    assert!(
+        instructions.starts_with("MCP hub serving 1 server(s): remote (1 tool(s))"),
+        "{instructions}"
+    );
+    assert!(instructions.contains("Remote intro line"), "{instructions}");
+    assert!(
+        instructions.contains("(full instructions via mcp_ctl_servers)"),
+        "{instructions}"
+    );
+
     let listing = call(
         hub,
         &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
     );
-    assert_eq!(tool_names(&listing), vec!["ping".to_string()]);
+    assert_eq!(
+        tool_names(&listing),
+        vec!["mcp_ctl_servers".to_string(), "ping".to_string()]
+    );
+    let tools = listing.json()["result"]["tools"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let ping = tools
+        .iter()
+        .find(|tool| tool["name"] == json!("ping"))
+        .expect("ping is published");
+    assert_eq!(ping["description"], json!("[remote] Answers pong"));
+
+    let detail = call(
+        hub,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "mcp_ctl_servers", "arguments": { "server": "remote" } }
+        }),
+    );
+    assert_eq!(detail.status, 200, "{}", detail.body);
+    assert_eq!(
+        detail.json()["result"]["structuredContent"]["instructions"],
+        json!("Remote intro line\nSecond detailed line")
+    );
 
     let response = call(
         hub,
@@ -325,7 +370,10 @@ fn a_remote_server_answering_plain_json_is_served_too() {
         hub,
         &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
     );
-    assert_eq!(tool_names(&listing), vec!["ping".to_string()]);
+    assert_eq!(
+        tool_names(&listing),
+        vec!["mcp_ctl_servers".to_string(), "ping".to_string()]
+    );
 
     sandbox.run(&["stop"]);
 }
@@ -351,7 +399,10 @@ fn a_configured_authorization_header_is_used_instead_of_oauth() {
         hub,
         &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
     );
-    assert_eq!(tool_names(&listing), vec!["ping".to_string()]);
+    assert_eq!(
+        tool_names(&listing),
+        vec!["mcp_ctl_servers".to_string(), "ping".to_string()]
+    );
 
     // No sign-in was needed, so there is nothing in the token store.
     assert!(!sandbox.state_dir().join("oauth.json").exists());
